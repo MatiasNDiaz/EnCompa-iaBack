@@ -42,10 +42,12 @@ select throws_ok($$ update public.categories set image_path = 'products/banner-t
   '23514', null, 'banner: rechaza una ruta fuera de categories/');
 select throws_ok($$ update public.categories set image_path = 'categories/../x.webp' where slug = 'postres' $$,
   '23514', null, 'banner: rechaza rutas con ../');
+-- Las 8 originales + Destilados ("Shot (45 ml)."). Bebidas va sin texto a propósito: la carta
+-- impresa no tiene (migración 20261127210000).
 select is(
   (select count(*)::int from public.categories
     where parent_id is null and description is not null and btrim(description) <> ''),
-  8, 'las 8 secciones raíz tienen el texto del banner');
+  9, 'las 9 secciones raíz con texto de banner lo tienen (Bebidas va sin texto)');
 
 -- =============================================================================
 -- 2. SIN STOCK POR HOY (como postgres)
