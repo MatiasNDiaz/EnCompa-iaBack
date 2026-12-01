@@ -100,7 +100,6 @@ const user = { email: `user-${run}@test.local`, password: pwd() };
 const createdUsers = [];
 const file = `products/test-${run}.webp`;
 const specialFile = `specials/test-${run}.webp`;
-const exceptionNote = `security-${run}`;
 const newsFile = `news/test-${run}.mp4`;
 const newsSlug = `security-${run}`;
 const newsRow = { title: "x", slug: newsSlug, description: "x", media_type: "image", media_path: "news/x.webp" };
@@ -182,8 +181,9 @@ try {
   check("horarios: lee el horario semanal", anonHours.ok, `status ${anonHours.status}`);
   const anonHoursPatch = await rest("site_settings?singleton=is.true", { method: "PATCH", body: { opening_hours: null } });
   check("horarios: NO cambia el horario", !anonHoursPatch.ok, `status ${anonHoursPatch.status}`);
-  const anonException = await rest("opening_exceptions", { method: "POST", body: { date: "2099-01-01", type: "closed", note: exceptionNote } });
-  check("horarios: NO crea días especiales", !anonException.ok, `status ${anonException.status}`);
+  // Prompt 19: los días especiales se borraron de la base.
+  const anonExceptions = await rest("opening_exceptions?select=date");
+  check("horarios: ya no existen los días especiales", !anonExceptions.ok, `status ${anonExceptions.status}`);
   const anonNews = await rest("news_posts", { method: "POST", body: newsRow });
   check("novedades: NO crea", !anonNews.ok, `status ${anonNews.status}`);
   check("novedades: NO sube archivos a news/", !(await upload(`news/anon-${run}.webp`)).ok);
@@ -206,15 +206,11 @@ try {
   const uSpecial = await rest("daily_specials?moment=not.is.null", { token: userToken, method: "PATCH", body: { is_published: false } });
   check("NO edita el plato del día (0 filas)",
     uSpecial.ok && (await uSpecial.json()).length === 0, `status ${uSpecial.status}`);
-  const uException = await rest("opening_exceptions", { token: userToken, method: "POST", body: { date: "2099-01-01", type: "closed", note: exceptionNote } });
-  check("NO crea días especiales", !uException.ok, `status ${uException.status}`);
   const uNews = await rest("news_posts", { token: userToken, method: "POST", body: newsRow });
   check("NO crea novedades", !uNews.ok, `status ${uNews.status}`);
   check("NO sube archivos a news/", !(await upload(`news/user-${run}.webp`, { token: userToken })).ok);
   const uHours = await rest("site_settings?singleton=is.true", { token: userToken, method: "PATCH", body: { opening_hours: null } });
   check("NO cambia el horario (0 filas)", uHours.ok && (await uHours.json()).length === 0, `status ${uHours.status}`);
-  const uPurge = await rest("rpc/purge_past_opening_exceptions", { token: userToken, method: "POST", body: {} });
-  check("la limpieza de días pasados no borra nada", uPurge.ok && (await uPurge.json()) === 0, `status ${uPurge.status}`);
 
   console.log("\nAdministrador");
   // Reescribe el MISMO precio que ya tenía: prueba el permiso sin alterar los datos del seed.
@@ -255,24 +251,23 @@ try {
   check("sube una foto a specials/", aSpecialUp.ok, `status ${aSpecialUp.status}`);
   await removeObject(specialFile, adminToken);
 
-  // Horarios: el admin crea, valida y borra días especiales (fecha lejana: no se ve en la web).
-  const aException = await rest("opening_exceptions", {
-    token: adminToken, method: "POST", body: { date: "2099-12-31", type: "closed", note: exceptionNote },
+  // Horarios: la base rechaza dos franjas en un día (Prompt 19) y un horario incompleto.
+  const twoRanges = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"].map(
+    (day) => ({
+      day,
+      ranges: day === "monday"
+        ? [{ open: "09:00", close: "12:00" }, { open: "18:00", close: "23:00" }]
+        : [{ open: "09:00", close: "23:00" }],
+    }),
+  );
+  const aTwoRanges = await rest("site_settings?singleton=is.true", {
+    token: adminToken, method: "PATCH", body: { opening_hours: twoRanges },
   });
-  check("horarios: el admin crea un día especial", aException.ok, `status ${aException.status}`);
-  const aBadException = await rest("opening_exceptions", {
-    token: adminToken, method: "POST", body: { date: "2099-12-30", type: "custom", note: exceptionNote },
-  });
-  check("horarios: NO acepta un horario distinto sin franjas", !aBadException.ok, `status ${aBadException.status}`);
+  check("horarios: NO acepta dos horarios en un día", !aTwoRanges.ok, `status ${aTwoRanges.status}`);
   const aBadHours = await rest("site_settings?singleton=is.true", {
     token: adminToken, method: "PATCH", body: { opening_hours: [{ day: "monday", ranges: [] }] },
   });
   check("horarios: NO acepta un horario semanal incompleto", !aBadHours.ok, `status ${aBadHours.status}`);
-  const aExceptionDelete = await rest(`opening_exceptions?note=eq.${encodeURIComponent(exceptionNote)}`, {
-    token: adminToken, method: "DELETE",
-  });
-  check("horarios: el admin borra el día especial",
-    aExceptionDelete.ok && (await aExceptionDelete.json()).length === 1, `status ${aExceptionDelete.status}`);
 
   // Novedades: el admin sube un video a news/, crea un borrador (no se ve público) y lo borra.
   const aNewsUp = await upload(newsFile, { token: adminToken, type: "video/mp4" });
@@ -304,9 +299,6 @@ try {
 } finally {
   await removeObject(file, null).catch(() => {});
   await fetch(`${API}/storage/v1/object/site-media/${specialFile}`, {
-    method: "DELETE", headers: { ...adminHeaders, Authorization: `Bearer ${SECRET}` },
-  }).catch(() => {});
-  await fetch(`${API}/rest/v1/opening_exceptions?note=eq.${encodeURIComponent(exceptionNote)}`, {
     method: "DELETE", headers: { ...adminHeaders, Authorization: `Bearer ${SECRET}` },
   }).catch(() => {});
   for (const path of [`rest/v1/news_posts?slug=eq.${newsSlug}`, `storage/v1/object/site-media/${newsFile}`]) {
