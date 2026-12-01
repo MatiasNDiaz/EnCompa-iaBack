@@ -32,6 +32,11 @@ desde cero con `npm run db:reset` (local). **No se hacen cambios manuales desde 
 | 23 | `*_opening_hours_today.sql` | Los días especiales usan `private.today_ar()` (la que ya existía) y se borra la duplicada `today_in_cordoba()` |
 | 24 | `*_news_posts.sql` | **Novedades**: tabla `news_posts` con RLS, trigger de `published_at` y carpeta `news/` en las políticas de Storage |
 | 25 | `*_news_card_layout.sql` | `news_posts.card_layout`: diseño de la tarjeta en la lista (`split` · `stacked` · `curved`), `split` por defecto |
+| 26 | `*_carta_impresa.sql` | Carta impresa del local: secciones nuevas Bebidas y Destilados; productos existentes actualizados por slug |
+| 27 | `*_site_updates_realtime.sql` | `public.notify_site_update(scope)`: Broadcast al canal privado `site-updates` para que la web abierta se refresque (Prompt 17) |
+| 28 | `*_rls_select_unificada.sql` | Una sola política SELECT por rol en cada tabla (Prompt 17, H8) |
+| 29 | `*_una_franja_por_dia.sql` | **Un horario por día**: CHECK `site_settings_one_range_per_day` con `private.has_one_range_per_day()` (Prompt 19) |
+| 30 | `*_eliminar_dias_especiales.sql` | Se borran `opening_exceptions` y `purge_past_opening_exceptions()`: un día distinto se avisa con Novedades (Prompt 19, OK de Mati) |
 
 `functions` va **antes** que `rls_policies` (el prompt técnico las listaba al revés) porque las
 políticas referencian las funciones y estas deben existir al crearlas.
@@ -152,28 +157,27 @@ Una fila por momento del día (`moment day_moment UNIQUE`): mañana, mediodía y
   mediodía 12:00–15:59, tarde/noche 16:00–05:59.
 - Tests: `supabase/tests/database/04_daily_specials.test.sql`.
 
-### Horarios (`site_settings.opening_hours` y `opening_exceptions`)
+### Horarios (`site_settings.opening_hours`)
 
 Se editan desde el panel (`/admin/horarios`) y se ven en Ubicación y en el pie de la web.
 
 - **Horario semanal**: se reutilizó el `jsonb` que ya existía (una tabla no aportaba nada: son
   7 días que se editan y se guardan juntos). Forma:
-  `[{ "day": "monday", "ranges": [{ "open": "09:00", "close": "15:00" }, …] }, …]`.
+  `[{ "day": "monday", "ranges": [{ "open": "09:00", "close": "15:00" }] }, …]`.
   `CHECK private.is_valid_opening_hours(opening_hours)`:
   - los 7 días, una vez cada uno; sin franjas = cerrado;
-  - hasta 2 franjas por día, `HH:MM`, en orden y sin superponerse;
+  - franjas `HH:MM`, en orden y sin superponerse;
   - cierre menor que la apertura = **termina al día siguiente** (ej. 19:00 → 01:00): solo la
     última franja del día y sin pisar la primera del día siguiente (también de domingo a lunes).
   - El panel exige marcar «Cierra al día siguiente» a mano; la base lo deduce de las horas.
-- **Días especiales** (`opening_exceptions`): `date` única, `type` `closed` | `custom`,
-  `ranges` (obligatorio y 1–2 franjas solo en `custom`; `NULL` en `closed`), `note` opcional
-  (≤ 120, se ve en la web). Reemplaza al horario semanal ese día.
-- **RLS**: anon y no-admin leen el horario y los días especiales **de hoy en adelante**
-  (`date >= private.today_ar()`, hora de Córdoba); solo el admin crea, edita y borra, y ve
-  también los pasados.
-- **Limpieza**: `public.purge_past_opening_exceptions()` borra los días que ya pasaron y
-  devuelve cuántos (`SECURITY INVOKER`: para quien no es admin borra 0). No es automática: el
-  panel muestra "Borrar N días que ya pasaron".
+- **Un horario por día** (Prompt 19): `CHECK site_settings_one_range_per_day` →
+  `private.has_one_range_per_day()`, como máximo una franja por día. La forma del dato no cambió
+  (sigue siendo un arreglo, ahora de 0 o 1). La función tiene `EXECUTE` para `authenticated`
+  porque el CHECK se evalúa con el rol del admin que guarda.
+- **Sin días especiales** (Prompt 19): la tabla `opening_exceptions` y
+  `purge_past_opening_exceptions()` se borraron (migración 30). Un feriado o un evento se avisa
+  con una Novedad.
+- **RLS**: todos leen el horario; solo el admin lo cambia (`UPDATE` de la fila única).
 - **Horario genérico inicial** (migración 21): todos los días de 9:00 a 23:00, solo si no había
   horario. El dueño lo cambia desde el panel.
 - Tests: `supabase/tests/database/05_opening_hours.test.sql` y `scripts/test-security-api.mjs`.
