@@ -1,14 +1,14 @@
 -- =============================================================================
 -- Horarios (pgTAP) · `npm run db:test`
--- Horario semanal (site_settings.opening_hours) con validación estricta, horario
--- genérico inicial, días especiales (opening_exceptions) y su RLS: la web ve solo de
--- hoy en adelante; solo el admin escribe y limpia los pasados.
+-- Horario semanal (site_settings.opening_hours) con validación estricta, UNA franja por día
+-- (Prompt 19) y quién puede leerlo y cambiarlo. Los días especiales se sacaron del panel y de
+-- la web en el Prompt 19 (la tabla queda sin uso hasta que se apruebe borrarla).
 -- Corre dentro de una transacción con ROLLBACK: no deja datos.
 -- =============================================================================
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(45);
+select plan(28);
 
 -- Semana de 9:00 a 23:00 con los días que se pisen en `overrides` ({ "friday": [...] }).
 create function pg_temp.week(overrides jsonb default '{}')
@@ -35,20 +35,12 @@ insert into auth.users (id, email, aud, role) values
 insert into public.profiles (id, full_name, role) values
   ('00000000-0000-4000-a000-0000000000a1', 'Admin de prueba', 'admin');
 
-delete from public.opening_exceptions;
-insert into public.opening_exceptions (date, type, ranges, note) values
-  (private.today_ar() - 1, 'custom', '[{"open": "10:00", "close": "18:00"}]', 'Ayer'),
-  (private.today_ar(),     'closed', null,                                     'Cerrado por lluvia'),
-  (private.today_ar() + 1, 'custom', '[{"open": "19:00", "close": "02:00"}]', 'Noche de chicas');
+select ok(private.is_valid_opening_hours((select opening_hours from public.site_settings)),
+  'el horario cargado es válido');
 
 -- =============================================================================
--- 1. ESTRUCTURA Y HORARIO GENÉRICO
+-- 1. REGLAS DE LAS FRANJAS (función de validación)
 -- =============================================================================
-select has_table('public', 'opening_exceptions', 'existe public.opening_exceptions');
-select col_is_unique('public', 'opening_exceptions', 'date', 'una sola excepción por fecha');
-select ok((select relrowsecurity from pg_class where oid = 'public.opening_exceptions'::regclass),
-  'RLS activa en opening_exceptions');
-select has_function('public', 'purge_past_opening_exceptions', 'existe la limpieza de días pasados');
 select ok(private.is_valid_opening_hours((select opening_hours from public.site_settings)),
   'el horario cargado es válido');
 
@@ -100,75 +92,40 @@ select lives_ok($$ update public.site_settings set opening_hours = pg_temp.week(
 
 -- =============================================================================
 -- 3. DÍAS ESPECIALES (reglas de datos, como postgres)
--- =============================================================================
-select throws_ok($$ insert into public.opening_exceptions (date, type, ranges)
-  values (current_date + 30, 'closed', '[{"open": "09:00", "close": "12:00"}]') $$,
-  '23514', null, 'cerrado: no lleva franjas');
-select throws_ok($$ insert into public.opening_exceptions (date, type) values (current_date + 30, 'custom') $$,
-  '23514', null, 'horario distinto: lleva franjas');
-select throws_ok($$ insert into public.opening_exceptions (date, type, ranges)
-  values (current_date + 30, 'custom', '[]') $$,
-  '23514', null, 'horario distinto: al menos una franja');
-select throws_ok($$ insert into public.opening_exceptions (date, type) values (current_date + 30, 'otro') $$,
-  '23514', null, 'tipo: solo closed o custom');
-select throws_ok($$ insert into public.opening_exceptions (date, type, note)
-  values (current_date + 30, 'closed', repeat('a', 121)) $$,
-  '23514', null, 'nota: máximo 120 caracteres');
-select throws_ok($$ insert into public.opening_exceptions (date, type)
-  values (private.today_ar(), 'closed') $$,
-  '23505', null, 'no puede haber dos excepciones para la misma fecha');
 
 -- =============================================================================
--- 4. VISITANTE (anon)
+-- 2. UNA FRANJA POR DÍA (Prompt 19)
+-- =============================================================================
+select ok(private.has_one_range_per_day(pg_temp.week()), 'una franja por día: válido');
+select ok(private.has_one_range_per_day(pg_temp.week('{"monday": []}')), 'día cerrado: válido');
+select ok(not private.has_one_range_per_day(pg_temp.week(
+  '{"friday": [{"open": "09:00", "close": "15:00"}, {"open": "19:00", "close": "23:00"}]}')),
+  'dos franjas en un día: inválido');
+select throws_ok($$ update public.site_settings set opening_hours = pg_temp.week(
+  '{"friday": [{"open": "09:00", "close": "15:00"}, {"open": "19:00", "close": "23:00"}]}') $$,
+  '23514', null, 'la base rechaza dos franjas en un día (CHECK)');
+select lives_ok($$ update public.site_settings set opening_hours = pg_temp.week(
+  '{"saturday": [{"open": "19:00", "close": "02:00"}]}') $$,
+  'la base acepta una franja que cierra al día siguiente');
+
+-- =============================================================================
+-- 3. QUIÉN LEE Y QUIÉN CAMBIA EL HORARIO
 -- =============================================================================
 set local role anon;
 select set_config('request.jwt.claims', '{"role":"anon"}', true);
-
-select is((select array_agg(note order by date) from public.opening_exceptions),
-  array['Cerrado por lluvia', 'Noche de chicas'], 'anon: ve solo de hoy en adelante');
 select ok((select opening_hours from public.site_settings) is not null, 'anon: lee el horario semanal');
-select throws_ok($$ insert into public.opening_exceptions (date, type) values (current_date + 40, 'closed') $$,
-  '42501', null, 'anon: NO crea días especiales');
-select throws_ok($$ select public.purge_past_opening_exceptions() $$,
-  '42501', null, 'anon: NO limpia días pasados');
 
--- =============================================================================
--- 5. USUARIO AUTENTICADO SIN ROL ADMIN
--- =============================================================================
 reset role;
 set local role authenticated;
 select set_config('request.jwt.claims',
   '{"sub":"00000000-0000-4000-a000-0000000000b2","role":"authenticated"}', true);
+with u as (update public.site_settings set opening_hours = pg_temp.week('{"sunday": []}') returning 1)
+select is(count(*)::int, 0, 'no-admin: NO cambia el horario (0 filas)') from u;
 
-select is((select count(*)::int from public.opening_exceptions), 2, 'no-admin: ve solo de hoy en adelante');
-select throws_ok($$ insert into public.opening_exceptions (date, type) values (current_date + 40, 'closed') $$,
-  '42501', null, 'no-admin: NO crea días especiales');
-with u as (update public.opening_exceptions set note = 'x' returning 1)
-select is(count(*)::int, 0, 'no-admin: NO edita (0 filas)') from u;
-select is(public.purge_past_opening_exceptions(), 0, 'no-admin: la limpieza no borra nada');
-
--- =============================================================================
--- 6. ADMINISTRADOR
--- =============================================================================
 reset role;
 set local role authenticated;
 select set_config('request.jwt.claims',
   '{"sub":"00000000-0000-4000-a000-0000000000a1","role":"authenticated"}', true);
-
-select is((select count(*)::int from public.opening_exceptions), 3, 'admin: ve también los pasados');
-select lives_ok($$ insert into public.opening_exceptions (date, type, ranges, note)
-  values (private.today_ar() + 3, 'custom', '[{"open": "09:00", "close": "13:00"}]', 'Feriado') $$,
-  'admin: agrega un día con horario distinto');
-with u as (update public.opening_exceptions set note = 'Abierto hasta tarde'
-  where date = private.today_ar() + 1 returning 1)
-select is(count(*)::int, 1, 'admin: edita la nota') from u;
-select is((select updated_at from public.opening_exceptions where date = private.today_ar() + 1),
-  now(), 'admin: updated_at se actualiza (trigger)');
-select is(public.purge_past_opening_exceptions(), 1, 'admin: limpia el día pasado');
-select is((select count(*)::int from public.opening_exceptions where date < private.today_ar()), 0,
-  'admin: ya no quedan días pasados');
-with d as (delete from public.opening_exceptions where note = 'Feriado' returning 1)
-select is(count(*)::int, 1, 'admin: elimina un día especial') from d;
 select lives_ok($$ update public.site_settings
   set opening_hours = pg_temp.week('{"sunday": []}') where singleton $$,
   'admin: cambia el horario semanal');
